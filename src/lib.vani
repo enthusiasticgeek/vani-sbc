@@ -902,3 +902,98 @@ fn sbc_decode(st: mut ref [i32; 2048], frame: ref [u8; 1024], frame_len: i64, pc
   }
   return nblk * nsb * nch * 2;
 }
+
+// ---- integer self test (no floating point: usable in kernels) ----------
+// Deterministic test signal: per channel a triangle wave (channel 0 ~430 Hz
+// at 44.1 kHz, amplitude 12000; channel 1 ~1470 Hz, amplitude 9000) plus
+// LCG noise of +-256. `n0` = index of the first sample frame; `lcg` carries
+// the noise state between calls.
+#[bounded_stack(bytes=72)]
+#[wcet(cycles=44)]
+fn sbc_tri(phase: i64, amp: i64) -> i64 {
+  let p: i64 = phase & 65535;
+  let v: i64 = if p < 32768 { p - 16384 } else { 49152 - p };   // -16384..16384
+  return (v * amp) >> 14;
+}
+
+#[bounded_stack(bytes=224)]
+fn sbc_test_signal(pcm: mut ref [u8; 512], frames_n: i64, nch: i64, n0: i64, lcg: mut ref [i64; 1]) {
+  let i: i64 = 0;
+  while i < frames_n {
+    let ch: i64 = 0;
+    while ch < nch {
+      lcg[0] = (lcg[0] * 1103515245 + 12345) & 2147483647;
+      let noise: i64 = ((lcg[0] >> 8) & 511) - 256;
+      let n: i64 = n0 + i;
+      let v: i64 = if ch == 0 { sbc_tri(n * 643, 12000) } else { sbc_tri(n * 2179, 9000) };
+      let u: i64 = (v + noise) & 65535;
+      let o: i64 = (i * nch + ch) * 2;
+      pcm[o] = (u & 255) as u8;
+      pcm[o + 1] = (u >> 8) as u8;
+      ch = ch + 1;
+    }
+    i = i + 1;
+  }
+}
+
+#[bounded_stack(bytes=64)]
+#[wcet(cycles=60)]
+fn sbc_get16(pcm: ref [u8; 512], idx: i64) -> i64 {
+  let v: i64 = (pcm[idx * 2] as i64) | ((pcm[idx * 2 + 1] as i64) << 8);
+  return if v >= 32768 { v - 65536 } else { v };
+}
+
+// Encodes `frames` frames of the test signal with an already initialised
+// encoder `enc`, decodes them with an initialised decoder `dec`, and
+// compares the output (after the 73-sample codec delay of 8 subbands; 37
+// for 4) with the input. res[0] = FNV-1a digest of every frame byte,
+// res[1] = signal energy, res[2] = error energy. Returns 0, or the first
+// encode/decode error.
+#[bounded_stack(bytes=3560)]
+fn sbc_self_test(enc: mut ref [i32; 2048], dec: mut ref [i32; 2048], pcm: mut ref [u8; 512],
+                 out: mut ref [u8; 512], frame: mut ref [u8; 1024], frames: i64, res: mut ref [i64; 4]) -> i64 {
+  let nch: i64 = sbc_cfg(enc, SBC_C_NCH());
+  let per: i64 = sbc_pcm_bytes(enc) / (2 * nch);
+  let delay: i64 = if sbc_cfg(enc, SBC_C_SUBBANDS()) == 8 { 73 } else { 37 };
+  // input history ring for the delay comparison (<= 128 sample frames x 2)
+  let ring: [i32; 512] = [0 as i32; 512];
+  let lcg: [i64; 1] = [1; 1];
+  let h: i64 = 2166136261;
+  let sig: i64 = 0;
+  let err: i64 = 0;
+  let f: i64 = 0;
+  while f < frames {
+    sbc_test_signal(pcm, per, nch, f * per, mut ref lcg);
+    let fl: i64 = sbc_encode(enc, pcm, frame);
+    if fl < 0 { return fl; }
+    let i: i64 = 0;
+    while i < fl {
+      h = ((h ^ (frame[i] as i64)) * 16777619) & 4294967295;
+      i = i + 1;
+    }
+    let pl: i64 = sbc_decode(dec, frame, fl, out);
+    if pl < 0 { return pl; }
+    i = 0;
+    while i < per {
+      let n: i64 = f * per + i;
+      let ch: i64 = 0;
+      while ch < nch {
+        ring[((n & 255) * 2) + ch] = sbc_get16(pcm, i * nch + ch) as i32;
+        if n >= delay + 300 {
+          let m: i64 = n - delay;
+          let x: i64 = ring[((m & 255) * 2) + ch] as i64;
+          let y: i64 = sbc_get16(out, i * nch + ch);
+          sig = sig + x * x;
+          err = err + (x - y) * (x - y);
+        }
+        ch = ch + 1;
+      }
+      i = i + 1;
+    }
+    f = f + 1;
+  }
+  res[0] = h;
+  res[1] = sig;
+  res[2] = err;
+  return 0;
+}

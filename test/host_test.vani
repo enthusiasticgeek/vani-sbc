@@ -129,9 +129,27 @@ fn main() -> i64 {
   frame[2] = 1 as u8;
   if sbc_decode(mut ref dec, ref frame, fl, mut ref pcm) != SBC_ERR_PARAM() { print "FAIL: bitpool 1"; fails = fails + 1; }
 
+  // integer self test (what kernels run): joint stereo 44.1k bp53 and mSBC
+  let e2: [i32; 2048] = [0 as i32; 2048];
+  let d2: [i32; 2048] = [0 as i32; 2048];
+  let o2: [u8; 512] = [0 as u8; 512];
+  let res: [i64; 4] = [0; 4];
+  let _ = sbc_init(mut ref e2, SBC_ROLE_ENC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  let _ = sbc_init(mut ref d2, SBC_ROLE_DEC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53);
+  let rc: i64 = sbc_self_test(mut ref e2, mut ref d2, mut ref pcm, mut ref o2, mut ref frame, 40, mut ref res);
+  print "self test SBC: rc", rc, "digest", res[0], "sig", res[1], "err", res[2];
+  if rc != 0 || res[0] != GOLDEN_SELF_SBC() || res[1] < res[2] * 1000 { print "FAIL: sbc_self_test SBC"; fails = fails + 1; }
+  let _ = sbc_init_msbc(mut ref e2, SBC_ROLE_ENC());
+  let _ = sbc_init_msbc(mut ref d2, SBC_ROLE_DEC());
+  rc = sbc_self_test(mut ref e2, mut ref d2, mut ref pcm, mut ref o2, mut ref frame, 40, mut ref res);
+  print "self test mSBC: rc", rc, "digest", res[0], "sig", res[1], "err", res[2];
+  if rc != 0 || res[0] != GOLDEN_SELF_MSBC() || res[1] < res[2] * 300 { print "FAIL: sbc_self_test mSBC"; fails = fails + 1; }
+
   if fails == 0 { print "PASS"; } else { print "FAIL", fails; }
   return fails;
 }
 
 fn GOLDEN_SBC() -> i64 { return 1319837070; }
 fn GOLDEN_MSBC() -> i64 { return 3179086158; }
+fn GOLDEN_SELF_SBC() -> i64 { return 3826614571; }
+fn GOLDEN_SELF_MSBC() -> i64 { return 355614804; }

@@ -1,0 +1,13 @@
+vani-sbc
+Copyright 2026 Pratik M. Tambe <enthusiasticgeek@gmail.com> and The vani-sbc Authors
+
+Bluetooth SBC / mSBC codec written from the Bluetooth A2DP specification,
+Appendix B (and HFP for mSBC), for Dhruva OS
+(https://github.com/enthusiasticgeek/dhruvaos).
+
+The analysis/synthesis prototype window values (src/tables.vani, generated
+by tools/gen_tables.py from tools/spec_tables.py) are the numeric constants
+of A2DP specification Section 12.8. They were transcribed from the public
+BlueZ sbc_tables.h, with BlueZ's documented sign changes undone to restore
+specification order; no BlueZ code is used. BlueZ libsbc is used only as an
+external interop reference by test/interop_test.py on the host.

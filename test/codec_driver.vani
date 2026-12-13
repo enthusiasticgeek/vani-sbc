@@ -1,0 +1,134 @@
+// Stdin/stdout driver for test/interop_test.py (host only).
+//
+// First line selects the instance:
+//   enc <freq> <blocks> <subbands> <mode> <alloc> <bitpool>
+//   encm                      (mSBC encoder)
+//   dec                       (SBC decoder)
+//   decm                      (mSBC decoder)
+// Then one hex line per frame (encoder: PCM in -> frame out; decoder:
+// frame in -> PCM out) until a line "end". Output per frame: "N <bytes>"
+// followed by ceil(bytes/6) lines, each one number = 6 bytes big-endian;
+// or "ERR <code>".
+
+use "../src/lib.vani";
+
+fn hexval(c: i64) -> i64 {
+  if c >= 48 && c <= 57 { return c - 48; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  if c >= 65 && c <= 70 { return c - 55; }
+  return 0;
+}
+
+// i-th space-separated decimal field of the first n bytes of buf.
+fn field(buf: ref [u8; 2048], n: i64, idx: i64) -> i64 {
+  let i: i64 = 0;
+  let f: i64 = 0;
+  let v: i64 = 0;
+  let seen: bool = false;
+  while i < n {
+    let c: i64 = buf[i] as i64;
+    if c == 32 {
+      if seen && f == idx { return v; }
+      if seen { f = f + 1; }
+      v = 0;
+      seen = false;
+    } else {
+      if c >= 48 && c <= 57 { v = v * 10 + (c - 48); }
+      seen = true;
+    }
+    i = i + 1;
+  }
+  return v;
+}
+
+fn emit1024(buf: ref [u8; 1024], n: i64) {
+  print "N", n;
+  let i: i64 = 0;
+  while i < n {
+    let w: i64 = 0;
+    let k: i64 = 0;
+    while k < 6 {
+      let b: i64 = if i + k < n { buf[i + k] as i64 } else { 0 };
+      w = (w << 8) | b;
+      k = k + 1;
+    }
+    print w;
+    i = i + 6;
+  }
+}
+
+fn emit512(buf: ref [u8; 512], n: i64) {
+  print "N", n;
+  let i: i64 = 0;
+  while i < n {
+    let w: i64 = 0;
+    let k: i64 = 0;
+    while k < 6 {
+      let b: i64 = if i + k < n { buf[i + k] as i64 } else { 0 };
+      w = (w << 8) | b;
+      k = k + 1;
+    }
+    print w;
+    i = i + 6;
+  }
+}
+
+fn main() -> i64 {
+  let st: [i32; 2048] = [0 as i32; 2048];
+  let pcm: [u8; 512] = [0 as u8; 512];
+  let frame: [u8; 1024] = [0 as u8; 1024];
+  let lb: [u8; 2048] = [0 as u8; 2048];
+  let head: OwnedStr = stdin_read_line();
+  let hn: i64 = str_len_bytes(head);
+  let i: i64 = 0;
+  while i < hn && i < 2048 {
+    lb[i] = str_byte_at(head, i) as u8;
+    i = i + 1;
+  }
+  let enc: bool = (lb[0] as i64) == 101;            // 'e'
+  let msbc: bool = hn > 3 && (lb[3] as i64) == 109; // 'm'
+  let r: i64 = 0;
+  if msbc {
+    r = sbc_init_msbc(mut ref st, if enc { SBC_ROLE_ENC() } else { SBC_ROLE_DEC() });
+  } else {
+    if enc {
+      r = sbc_init(mut ref st, SBC_ROLE_ENC(), field(ref lb, hn, 1), field(ref lb, hn, 2), field(ref lb, hn, 3),
+                   field(ref lb, hn, 4), field(ref lb, hn, 5), field(ref lb, hn, 6));
+    } else {
+      r = sbc_init(mut ref st, SBC_ROLE_DEC(), 2, 16, 8, 3, 0, 32);
+    }
+  }
+  print "INIT", r;
+  let going: bool = true;
+  while going {
+    let line: OwnedStr = stdin_read_line();
+    let n: i64 = str_len_bytes(line);
+    if n == 0 {
+      going = false;
+    } else {
+      if n == 3 && (str_byte_at(line, 0) as i64) == 101 && (str_byte_at(line, 1) as i64) == 110 {
+        going = false;
+      } else {
+        let nb: i64 = n / 2;
+        i = 0;
+        while i < nb && i < 1024 {
+          let v: i64 = (hexval(str_byte_at(line, 2 * i) as i64) << 4) | hexval(str_byte_at(line, 2 * i + 1) as i64);
+          if enc {
+            if i < 512 { pcm[i] = v as u8; }
+          } else {
+            frame[i] = v as u8;
+          }
+          i = i + 1;
+        }
+        if enc {
+          let fl: i64 = sbc_encode(mut ref st, ref pcm, mut ref frame);
+          if fl < 0 { print "ERR", fl; } else { emit1024(ref frame, fl); }
+        } else {
+          let pl: i64 = sbc_decode(mut ref st, ref frame, nb, mut ref pcm);
+          if pl < 0 { print "ERR", pl; } else { emit512(ref pcm, pl); }
+        }
+      }
+    }
+  }
+  return 0;
+}

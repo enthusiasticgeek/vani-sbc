@@ -1,0 +1,904 @@
+// vani-sbc v0.1.0 -- Bluetooth SBC (low-complexity subband codec) encoder
+// and decoder, A2DP specification Appendix B, plus mSBC (HFP 1.6+ wideband
+// speech: 16 kHz mono, 15 blocks, 8 subbands, bitpool 26).
+//
+// Pure vani, hardware-agnostic, heap-free, integer only (no floating
+// point): every buffer is a caller-owned fixed-size array, every loop has a
+// bound fixed by the (validated) configuration, so the cost of one frame is
+// bounded. Written for DhruvaOS's A2DP source and HFP wideband path.
+//
+// One codec instance = one `[i32; 2048]` state array (8 KB) holding the
+// constant tables, the configuration, the filter history and the per-frame
+// scratch. sbc_init() fills it; nothing else is needed.
+//
+//   encoder: sbc_init(st, SBC_ROLE_ENC, freq, blocks, subbands, mode, alloc,
+//            bitpool) or sbc_init_msbc(st, SBC_ROLE_ENC);
+//            sbc_encode(st, pcm, out) -> frame bytes (PCM = sbc_pcm_bytes(st)
+//            bytes of interleaved little-endian int16).
+//   decoder: sbc_init(st, SBC_ROLE_DEC, ...) (stream parameters come from
+//            each frame's header) or sbc_init_msbc(st, SBC_ROLE_DEC);
+//            sbc_decode(st, frame, frame_len, pcm) -> PCM bytes, or < 0.
+//
+// Fixed point (PCM sample = 1 LSB):
+//   prototype window C[i] Q20, cosine matrices Q15, history X / V in PCM
+//   units resp. Q8, subband samples Q8 (|x| < 2^25), i64 accumulators.
+//
+// Frames from the decoder's input are untrusted (they come from a radio
+// peer): the sync word, every header field, the bitpool limits of the
+// specification, the frame length against the bytes supplied and the CRC-8
+// are all checked before any sample is touched.
+
+use "tables.vani";
+
+// ---- public constants -------------------------------------------------
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_ROLE_ENC() -> i64 { return 1; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_ROLE_DEC() -> i64 { return 2; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_FREQ_16000() -> i64 { return 0; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_FREQ_32000() -> i64 { return 1; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_FREQ_44100() -> i64 { return 2; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_FREQ_48000() -> i64 { return 3; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_MODE_MONO() -> i64 { return 0; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_MODE_DUAL() -> i64 { return 1; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_MODE_STEREO() -> i64 { return 2; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_MODE_JOINT() -> i64 { return 3; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_ALLOC_LOUDNESS() -> i64 { return 0; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_ALLOC_SNR() -> i64 { return 1; }
+
+// Error codes (negative returns).
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=7)]
+fn SBC_ERR_NOT_INIT() -> i64 { return -1; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=7)]
+fn SBC_ERR_SYNC() -> i64 { return -2; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=7)]
+fn SBC_ERR_PARAM() -> i64 { return -3; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=7)]
+fn SBC_ERR_SHORT() -> i64 { return -4; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=7)]
+fn SBC_ERR_CRC() -> i64 { return -5; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=7)]
+fn SBC_ERR_TABLES() -> i64 { return -6; }
+
+// Largest frame the specification allows (dual channel, 8 subbands, 16
+// blocks, bitpool 128: 4 + 8 + 512 = 524) and largest PCM block per frame
+// (16 blocks x 8 subbands x 2 channels x 2 bytes).
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn sbc_frame_max() -> i64 { return 524; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn sbc_pcm_max() -> i64 { return 512; }
+
+// ---- state layout (i32 indices) ---------------------------------------
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_TAB() -> i64 { return 0; }        // 457 table words
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_CFG() -> i64 { return 460; }      // 12 config words
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_POS() -> i64 { return 472; }      // ring position per channel
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_SF() -> i64 { return 480; }       // scale factor [ch*8+sb]
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_BITS() -> i64 { return 496; }     // allocated bits [ch*8+sb]
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_NEED() -> i64 { return 512; }     // bitneed [ch*8+sb]
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_JOIN() -> i64 { return 528; }     // joint flags [sb]
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_Y() -> i64 { return 536; }        // analysis scratch, 2M words
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_SB() -> i64 { return 560; }       // subband samples [(blk*2+ch)*8+sb]
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_HIST() -> i64 { return 816; }     // per channel 320 words of history
+#[bounded_stack(bytes=36)]
+#[wcet(cycles=7)]
+fn SBC_MAGIC() -> i32 { return 1396851523 as i32; }  // "SBCC"
+
+// config word offsets
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_FREQ() -> i64 { return 0; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_BLOCKS() -> i64 { return 1; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_SUBBANDS() -> i64 { return 2; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_MODE() -> i64 { return 3; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_ALLOC() -> i64 { return 4; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_BITPOOL() -> i64 { return 5; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_MSBC() -> i64 { return 6; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_NCH() -> i64 { return 7; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_MAGIC() -> i64 { return 8; }
+#[bounded_stack(bytes=40)]
+#[wcet(cycles=6)]
+fn SBC_C_ROLE() -> i64 { return 9; }
+
+#[bounded_stack(bytes=96)]
+#[wcet(cycles=26)]
+fn sbc_cfg(st: ref [i32; 2048], k: i64) -> i64 { return st[SBC_CFG() + k] as i64; }
+
+// ---- table setup ------------------------------------------------------
+// Expands the generated byte tables into st[0..457) and checks their sum.
+#[bounded_stack(bytes=136)]
+fn sbc_load_tables(st: mut ref [i32; 2048]) -> i64 {
+  let sum: i64 = 0;
+  let i: i64 = 0;
+  while i < 457 {
+    let w: u32 = mmio_read_u32(SBC_TAB_BYTES + i * 4);
+    let v: i32 = w as i32;
+    st[SBC_TAB() + i] = v;
+    sum = sum + (v as i64);
+    i = i + 1;
+  }
+  if sum != sbc_tab_sum_expected() {
+    return SBC_ERR_TABLES();
+  }
+  return 0;
+}
+
+// Largest bitpool the specification allows for a channel mode.
+#[bounded_stack(bytes=112)]
+#[wcet(cycles=73)]
+fn sbc_bitpool_max(nsb: i64, mode: i64) -> i64 {
+  let m: i64 = if mode == SBC_MODE_MONO() || mode == SBC_MODE_DUAL() { 16 * nsb } else { 32 * nsb };
+  if m > 250 {
+    return 250;
+  }
+  return m;
+}
+
+// Frame length in bytes for a configuration (A2DP spec 12.9).
+#[bounded_stack(bytes=136)]
+#[wcet(cycles=216)]
+fn sbc_frame_length_for(nch: i64, nsb: i64, nblk: i64, mode: i64, bitpool: i64) -> i64 {
+  let n: i64 = 4 + (4 * nsb * nch) / 8;
+  if mode == SBC_MODE_MONO() || mode == SBC_MODE_DUAL() {
+    n = n + (nblk * nch * bitpool + 7) / 8;
+  } else {
+    if mode == SBC_MODE_STEREO() {
+      n = n + (nblk * bitpool + 7) / 8;
+    } else {
+      n = n + (nsb + nblk * bitpool + 7) / 8;
+    }
+  }
+  return n;
+}
+
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=281)]
+fn sbc_set_cfg(st: mut ref [i32; 2048], fidx: i64, nblk: i64, nsb: i64, mode: i64, alloc: i64,
+               bitpool: i64, msbc: i64) {
+  st[SBC_CFG() + SBC_C_FREQ()] = fidx as i32;
+  st[SBC_CFG() + SBC_C_BLOCKS()] = nblk as i32;
+  st[SBC_CFG() + SBC_C_SUBBANDS()] = nsb as i32;
+  st[SBC_CFG() + SBC_C_MODE()] = mode as i32;
+  st[SBC_CFG() + SBC_C_ALLOC()] = alloc as i32;
+  st[SBC_CFG() + SBC_C_BITPOOL()] = bitpool as i32;
+  st[SBC_CFG() + SBC_C_MSBC()] = msbc as i32;
+  st[SBC_CFG() + SBC_C_NCH()] = (if mode == SBC_MODE_MONO() { 1 } else { 2 }) as i32;
+}
+
+// Clears filter history and ring positions (new stream).
+#[bounded_stack(bytes=104)]
+fn sbc_reset_history(st: mut ref [i32; 2048]) {
+  let i: i64 = SBC_HIST();
+  while i < SBC_HIST() + 640 {
+    st[i] = 0 as i32;
+    i = i + 1;
+  }
+  st[SBC_POS()] = 0 as i32;
+  st[SBC_POS() + 1] = 0 as i32;
+}
+
+#[bounded_stack(bytes=199)]
+#[wcet(cycles=271)]
+fn sbc_params_valid(fidx: i64, nblk: i64, nsb: i64, mode: i64, alloc: i64, bitpool: i64) -> bool {
+  if fidx < 0 || fidx > 3 { return false; }
+  if nblk != 4 && nblk != 8 && nblk != 12 && nblk != 16 { return false; }
+  if nsb != 4 && nsb != 8 { return false; }
+  if mode < 0 || mode > 3 { return false; }
+  if alloc < 0 || alloc > 1 { return false; }
+  if bitpool < 2 || bitpool > sbc_bitpool_max(nsb, mode) { return false; }
+  return true;
+}
+
+// Initialises a codec instance. role: SBC_ROLE_ENC / SBC_ROLE_DEC. For a
+// decoder the parameters are only a starting point (each frame header
+// carries its own). Returns 0, or SBC_ERR_PARAM / SBC_ERR_TABLES.
+#[bounded_stack(bytes=335)]
+fn sbc_init(st: mut ref [i32; 2048], role: i64, fidx: i64, nblk: i64, nsb: i64, mode: i64,
+            alloc: i64, bitpool: i64) -> i64 {
+  st[SBC_CFG() + SBC_C_MAGIC()] = 0 as i32;
+  if role != SBC_ROLE_ENC() && role != SBC_ROLE_DEC() { return SBC_ERR_PARAM(); }
+  if !sbc_params_valid(fidx, nblk, nsb, mode, alloc, bitpool) { return SBC_ERR_PARAM(); }
+  let r: i64 = sbc_load_tables(st);
+  if r != 0 { return r; }
+  sbc_set_cfg(st, fidx, nblk, nsb, mode, alloc, bitpool, 0);
+  sbc_reset_history(st);
+  st[SBC_CFG() + SBC_C_ROLE()] = role as i32;
+  st[SBC_CFG() + SBC_C_MAGIC()] = SBC_MAGIC();
+  return 0;
+}
+
+// mSBC (HFP wideband speech): 16 kHz, mono, 15 blocks, 8 subbands,
+// loudness, bitpool 26; 57-byte frames with sync word 0xAD.
+#[bounded_stack(bytes=224)]
+fn sbc_init_msbc(st: mut ref [i32; 2048], role: i64) -> i64 {
+  st[SBC_CFG() + SBC_C_MAGIC()] = 0 as i32;
+  if role != SBC_ROLE_ENC() && role != SBC_ROLE_DEC() { return SBC_ERR_PARAM(); }
+  let r: i64 = sbc_load_tables(st);
+  if r != 0 { return r; }
+  sbc_set_cfg(st, 0, 15, 8, SBC_MODE_MONO(), SBC_ALLOC_LOUDNESS(), 26, 1);
+  sbc_reset_history(st);
+  st[SBC_CFG() + SBC_C_ROLE()] = role as i32;
+  st[SBC_CFG() + SBC_C_MAGIC()] = SBC_MAGIC();
+  return 0;
+}
+
+#[bounded_stack(bytes=89)]
+#[wcet(cycles=94)]
+fn sbc_ready(st: ref [i32; 2048], role: i64) -> bool {
+  return st[SBC_CFG() + SBC_C_MAGIC()] == SBC_MAGIC() && (st[SBC_CFG() + SBC_C_ROLE()] as i64) == role;
+}
+
+// Encoded frame length / PCM bytes per frame for the current configuration.
+#[bounded_stack(bytes=184)]
+#[wcet(cycles=441)]
+fn sbc_frame_len(st: ref [i32; 2048]) -> i64 {
+  return sbc_frame_length_for(sbc_cfg(st, SBC_C_NCH()), sbc_cfg(st, SBC_C_SUBBANDS()),
+    sbc_cfg(st, SBC_C_BLOCKS()), sbc_cfg(st, SBC_C_MODE()), sbc_cfg(st, SBC_C_BITPOOL()));
+}
+#[bounded_stack(bytes=144)]
+#[wcet(cycles=156)]
+fn sbc_pcm_bytes(st: ref [i32; 2048]) -> i64 {
+  return sbc_cfg(st, SBC_C_BLOCKS()) * sbc_cfg(st, SBC_C_SUBBANDS()) * sbc_cfg(st, SBC_C_NCH()) * 2;
+}
+
+// ---- bit allocation (A2DP spec 12.6.3) --------------------------------
+#[bounded_stack(bytes=128)]
+#[wcet(cycles=172)]
+fn sbc_offset(fidx: i64, nsb: i64, sb: i64) -> i64 {
+  if nsb == 4 {
+    if sb == 0 { return if fidx == 0 { -1 } else { -2 }; }
+    if sb == 3 && fidx != 0 { return 1; }
+    return 0;
+  }
+  if sb == 0 {
+    if fidx == 0 { return -2; }
+    if fidx == 1 { return -3; }
+    return -4;
+  }
+  if sb == 7 { return if fidx == 0 { 1 } else { 2 }; }
+  if sb == 6 && fidx != 0 { return 1; }
+  return 0;
+}
+
+// Allocation over channels ch0..=ch1 (one channel for mono/dual, both for
+// stereo/joint). The slice loop ends within maxneed - minneed + 17 rounds
+// (each subband contributes up to 17 bits, and the bitpool limits keep the
+// pool below that); the 64-round cap only bounds the WCET.
+#[bounded_stack(bytes=504)]
+fn sbc_alloc_run(st: mut ref [i32; 2048], ch0: i64, ch1: i64, nsb: i64, bitpool: i64) {
+  let maxneed: i64 = -100;
+  let ch: i64 = ch0;
+  while ch <= ch1 {
+    let sb: i64 = 0;
+    while sb < nsb {
+      let n: i64 = st[SBC_NEED() + ch * 8 + sb] as i64;
+      if n > maxneed { maxneed = n; }
+      sb = sb + 1;
+    }
+    ch = ch + 1;
+  }
+  let bitcount: i64 = 0;
+  let slicecount: i64 = 0;
+  let bitslice: i64 = maxneed + 1;
+  let rounds: i64 = 0;
+  while rounds < 64 {
+    bitslice = bitslice - 1;
+    bitcount = bitcount + slicecount;
+    slicecount = 0;
+    ch = ch0;
+    while ch <= ch1 {
+      let sb: i64 = 0;
+      while sb < nsb {
+        let n: i64 = st[SBC_NEED() + ch * 8 + sb] as i64;
+        if n > bitslice + 1 && n < bitslice + 16 {
+          slicecount = slicecount + 1;
+        } else {
+          if n == bitslice + 1 { slicecount = slicecount + 2; }
+        }
+        sb = sb + 1;
+      }
+      ch = ch + 1;
+    }
+    if bitcount + slicecount >= bitpool { rounds = 64; }
+    rounds = rounds + 1;
+  }
+  if bitcount + slicecount == bitpool {
+    bitcount = bitcount + slicecount;
+    bitslice = bitslice - 1;
+  }
+  ch = ch0;
+  while ch <= ch1 {
+    let sb: i64 = 0;
+    while sb < nsb {
+      let n: i64 = st[SBC_NEED() + ch * 8 + sb] as i64;
+      let b: i64 = 0;
+      if n >= bitslice + 2 {
+        b = n - bitslice;
+        if b > 16 { b = 16; }
+      }
+      st[SBC_BITS() + ch * 8 + sb] = b as i32;
+      sb = sb + 1;
+    }
+    ch = ch + 1;
+  }
+  // Distribute the remainder: subband-major, channel-minor order.
+  let nchr: i64 = ch1 - ch0 + 1;
+  let total: i64 = nsb * nchr;
+  let i: i64 = 0;
+  while bitcount < bitpool && i < total {
+    let c: i64 = ch0 + (i % nchr);
+    let sb: i64 = i / nchr;
+    let idx: i64 = c * 8 + sb;
+    let b: i64 = st[SBC_BITS() + idx] as i64;
+    if b >= 2 && b < 16 {
+      st[SBC_BITS() + idx] = (b + 1) as i32;
+      bitcount = bitcount + 1;
+    } else {
+      if (st[SBC_NEED() + idx] as i64) == bitslice + 1 && bitpool > bitcount + 1 {
+        st[SBC_BITS() + idx] = 2 as i32;
+        bitcount = bitcount + 2;
+      }
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while bitcount < bitpool && i < total {
+    let c: i64 = ch0 + (i % nchr);
+    let sb: i64 = i / nchr;
+    let idx: i64 = c * 8 + sb;
+    let b: i64 = st[SBC_BITS() + idx] as i64;
+    if b < 16 {
+      st[SBC_BITS() + idx] = (b + 1) as i32;
+      bitcount = bitcount + 1;
+    }
+    i = i + 1;
+  }
+}
+
+// bits[ch][sb] from scale_factor[ch][sb] and the configuration.
+#[bounded_stack(bytes=680)]
+fn sbc_bit_alloc(st: mut ref [i32; 2048]) {
+  let nch: i64 = sbc_cfg(st, SBC_C_NCH());
+  let nsb: i64 = sbc_cfg(st, SBC_C_SUBBANDS());
+  let mode: i64 = sbc_cfg(st, SBC_C_MODE());
+  let alloc: i64 = sbc_cfg(st, SBC_C_ALLOC());
+  let fidx: i64 = sbc_cfg(st, SBC_C_FREQ());
+  let bitpool: i64 = sbc_cfg(st, SBC_C_BITPOOL());
+  let ch: i64 = 0;
+  while ch < nch {
+    let sb: i64 = 0;
+    while sb < nsb {
+      let sf: i64 = st[SBC_SF() + ch * 8 + sb] as i64;
+      let need: i64 = sf;
+      if alloc == SBC_ALLOC_LOUDNESS() {
+        if sf == 0 {
+          need = -5;
+        } else {
+          let loud: i64 = sf - sbc_offset(fidx, nsb, sb);
+          need = if loud > 0 { loud / 2 } else { loud };
+        }
+      }
+      st[SBC_NEED() + ch * 8 + sb] = need as i32;
+      sb = sb + 1;
+    }
+    ch = ch + 1;
+  }
+  if mode == SBC_MODE_MONO() || mode == SBC_MODE_DUAL() {
+    ch = 0;
+    while ch < nch {
+      sbc_alloc_run(st, ch, ch, nsb, bitpool);
+      ch = ch + 1;
+    }
+  } else {
+    sbc_alloc_run(st, 0, 1, nsb, bitpool);
+  }
+}
+
+// ---- CRC-8 (x^8 + x^4 + x^3 + x^2 + 1) over a bit range ---------------
+#[bounded_stack(bytes=136)]
+fn sbc_crc8_bits(buf: ref [u8; 1024], bit_from: i64, nbits: i64, crc_in: i64) -> i64 {
+  let crc: i64 = crc_in;
+  let i: i64 = 0;
+  while i < nbits {
+    let pos: i64 = bit_from + i;
+    let bit: i64 = ((buf[pos >> 3] as i64) >> (7 - (pos & 7))) & 1;
+    let fb: i64 = ((crc >> 7) & 1) ^ bit;
+    crc = (crc << 1) & 255;
+    if fb == 1 { crc = crc ^ 29; }
+    i = i + 1;
+  }
+  return crc;
+}
+
+// CRC of a frame: header bytes 1-2, then (from bit 32) the join flags and
+// scale factors.
+#[bounded_stack(bytes=200)]
+fn sbc_frame_crc(buf: ref [u8; 1024], nbits_after: i64) -> i64 {
+  let crc: i64 = sbc_crc8_bits(buf, 8, 16, 15);
+  return sbc_crc8_bits(buf, 32, nbits_after, crc);
+}
+
+// ---- bit writer / reader ----------------------------------------------
+// w[0] pending bits, w[1] pending count (< 8 between calls), w[2] byte pos.
+#[bounded_stack(bytes=72)]
+fn sbc_bw_put(out: mut ref [u8; 1024], w: mut ref [i64; 4], v: i64, n: i64) {
+  w[0] = (w[0] << n) | (v & ((1 << n) - 1));
+  w[1] = w[1] + n;
+  while w[1] >= 8 {
+    w[1] = w[1] - 8;
+    out[w[2]] = ((w[0] >> w[1]) & 255) as u8;
+    w[2] = w[2] + 1;
+  }
+  w[0] = w[0] & ((1 << w[1]) - 1);
+}
+
+// Writes the pending partial byte (zero padded) without consuming it.
+#[bounded_stack(bytes=56)]
+#[wcet(cycles=48)]
+fn sbc_bw_peek_flush(out: mut ref [u8; 1024], w: ref [i64; 4]) {
+  if w[1] > 0 {
+    out[w[2]] = ((w[0] << (8 - w[1])) & 255) as u8;
+  }
+}
+
+// r[0] = bit position. Callers check the frame length first.
+#[bounded_stack(bytes=104)]
+fn sbc_br_get(buf: ref [u8; 1024], r: mut ref [i64; 2], n: i64) -> i64 {
+  let v: i64 = 0;
+  let i: i64 = 0;
+  while i < n {
+    let pos: i64 = r[0];
+    v = (v << 1) | (((buf[pos >> 3] as i64) >> (7 - (pos & 7))) & 1);
+    r[0] = pos + 1;
+    i = i + 1;
+  }
+  return v;
+}
+
+// ---- encoder ----------------------------------------------------------
+#[bounded_stack(bytes=84)]
+#[wcet(cycles=67)]
+fn sbc_pcm_sample(pcm: ref [u8; 512], idx: i64) -> i32 {
+  let lo: i64 = pcm[idx * 2] as i64;
+  let hi: i64 = pcm[idx * 2 + 1] as i64;
+  let v: i64 = lo | (hi << 8);
+  if v >= 32768 { v = v - 65536; }
+  return v as i32;
+}
+
+// One block of M input samples for one channel -> M subband samples (Q8)
+// at SBC_SB for (blk, ch). History is a doubled ring of 10M words.
+#[bounded_stack(bytes=360)]
+fn sbc_analyze_block(st: mut ref [i32; 2048], pcm: ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
+  let m: i64 = nsb;
+  let l: i64 = 10 * m;
+  let base: i64 = SBC_HIST() + ch * 320;
+  let p: i64 = (st[SBC_POS() + ch] as i64) - m;
+  if p < 0 { p = p + l; }
+  st[SBC_POS() + ch] = p as i32;
+  let j: i64 = 0;
+  while j < m {
+    let s: i32 = sbc_pcm_sample(pcm, (blk * m + j) * nch + ch);
+    let q: i64 = p + m - 1 - j;
+    st[base + q] = s;
+    st[base + q + l] = s;
+    j = j + 1;
+  }
+  let po: i64 = if m == 4 { 0 } else { 40 };
+  let co: i64 = if m == 4 { 120 } else { 152 };
+  let i: i64 = 0;
+  while i < 2 * m {
+    let acc: i64 = 0;
+    let t: i64 = 0;
+    while t < 5 {
+      let idx: i64 = i + 2 * m * t;
+      acc = acc + (st[po + idx] as i64) * (st[base + p + idx] as i64);
+      t = t + 1;
+    }
+    st[SBC_Y() + i] = ((acc + 128) >> 8) as i32;
+    i = i + 1;
+  }
+  let k: i64 = 0;
+  while k < m {
+    let acc: i64 = 0;
+    i = 0;
+    while i < 2 * m {
+      acc = acc + (st[co + k * 2 * m + i] as i64) * (st[SBC_Y() + i] as i64);
+      i = i + 1;
+    }
+    st[SBC_SB() + (blk * 2 + ch) * 8 + k] = ((acc + 262144) >> 19) as i32;
+    k = k + 1;
+  }
+}
+
+#[bounded_stack(bytes=48)]
+#[wcet(cycles=21)]
+fn sbc_abs64(v: i64) -> i64 { return if v < 0 { 0 - v } else { v }; }
+
+// Smallest s in 0..15 with max|x| < 2^(s+1) (x in Q8).
+#[bounded_stack(bytes=64)]
+fn sbc_scale_of(maxabs: i64) -> i64 {
+  let s: i64 = 0;
+  while s < 15 && maxabs >= (1 << (s + 9)) {
+    s = s + 1;
+  }
+  return s;
+}
+
+#[bounded_stack(bytes=208)]
+fn sbc_scale_factors(st: mut ref [i32; 2048], nblk: i64, nsb: i64, nch: i64) {
+  let ch: i64 = 0;
+  while ch < nch {
+    let sb: i64 = 0;
+    while sb < nsb {
+      let mx: i64 = 0;
+      let b: i64 = 0;
+      while b < nblk {
+        let a: i64 = sbc_abs64(st[SBC_SB() + (b * 2 + ch) * 8 + sb] as i64);
+        if a > mx { mx = a; }
+        b = b + 1;
+      }
+      st[SBC_SF() + ch * 8 + sb] = sbc_scale_of(mx) as i32;
+      sb = sb + 1;
+    }
+    ch = ch + 1;
+  }
+}
+
+// Joint stereo: code subband sb as mid/side when that needs smaller scale
+// factors (never the last subband).
+#[bounded_stack(bytes=288)]
+fn sbc_joint_decide(st: mut ref [i32; 2048], nblk: i64, nsb: i64) {
+  let sb: i64 = 0;
+  while sb < nsb {
+    st[SBC_JOIN() + sb] = 0 as i32;
+    if sb < nsb - 1 {
+      let mm: i64 = 0;
+      let ms: i64 = 0;
+      let b: i64 = 0;
+      while b < nblk {
+        let l: i64 = st[SBC_SB() + (b * 2) * 8 + sb] as i64;
+        let r: i64 = st[SBC_SB() + (b * 2 + 1) * 8 + sb] as i64;
+        let am: i64 = sbc_abs64((l + r) >> 1);
+        let as_: i64 = sbc_abs64((l - r) >> 1);
+        if am > mm { mm = am; }
+        if as_ > ms { ms = as_; }
+        b = b + 1;
+      }
+      let sm: i64 = sbc_scale_of(mm);
+      let ss: i64 = sbc_scale_of(ms);
+      if sm + ss < (st[SBC_SF() + sb] as i64) + (st[SBC_SF() + 8 + sb] as i64) {
+        st[SBC_JOIN() + sb] = 1 as i32;
+        st[SBC_SF() + sb] = sm as i32;
+        st[SBC_SF() + 8 + sb] = ss as i32;
+        b = 0;
+        while b < nblk {
+          let il: i64 = SBC_SB() + (b * 2) * 8 + sb;
+          let ir: i64 = SBC_SB() + (b * 2 + 1) * 8 + sb;
+          let l: i64 = st[il] as i64;
+          let r: i64 = st[ir] as i64;
+          st[il] = ((l + r) >> 1) as i32;
+          st[ir] = ((l - r) >> 1) as i32;
+          b = b + 1;
+        }
+      }
+    }
+    sb = sb + 1;
+  }
+}
+
+// Encodes one frame: sbc_pcm_bytes(st) bytes of interleaved little-endian
+// int16 from `pcm` -> `out`. Returns the frame length, or < 0.
+#[bounded_stack(bytes=1024)]
+fn sbc_encode(st: mut ref [i32; 2048], pcm: ref [u8; 512], out: mut ref [u8; 1024]) -> i64 {
+  if !sbc_ready(st, SBC_ROLE_ENC()) { return SBC_ERR_NOT_INIT(); }
+  let nblk: i64 = sbc_cfg(st, SBC_C_BLOCKS());
+  let nsb: i64 = sbc_cfg(st, SBC_C_SUBBANDS());
+  let nch: i64 = sbc_cfg(st, SBC_C_NCH());
+  let mode: i64 = sbc_cfg(st, SBC_C_MODE());
+  let msbc: i64 = sbc_cfg(st, SBC_C_MSBC());
+  let b: i64 = 0;
+  while b < nblk {
+    let ch: i64 = 0;
+    while ch < nch {
+      sbc_analyze_block(st, pcm, ch, b, nsb, nch);
+      ch = ch + 1;
+    }
+    b = b + 1;
+  }
+  sbc_scale_factors(st, nblk, nsb, nch);
+  if mode == SBC_MODE_JOINT() {
+    sbc_joint_decide(st, nblk, nsb);
+  }
+  sbc_bit_alloc(st);
+
+  let w: [i64; 4] = [0; 4];
+  if msbc == 1 {
+    sbc_bw_put(out, mut ref w, 173, 8);   // 0xAD
+    sbc_bw_put(out, mut ref w, 0, 16);
+  } else {
+    sbc_bw_put(out, mut ref w, 156, 8);   // 0x9C
+    sbc_bw_put(out, mut ref w, sbc_cfg(st, SBC_C_FREQ()), 2);
+    sbc_bw_put(out, mut ref w, nblk / 4 - 1, 2);
+    sbc_bw_put(out, mut ref w, mode, 2);
+    sbc_bw_put(out, mut ref w, sbc_cfg(st, SBC_C_ALLOC()), 1);
+    sbc_bw_put(out, mut ref w, if nsb == 8 { 1 } else { 0 }, 1);
+    sbc_bw_put(out, mut ref w, sbc_cfg(st, SBC_C_BITPOOL()), 8);
+  }
+  sbc_bw_put(out, mut ref w, 0, 8);       // CRC, filled below
+  let crc_bits: i64 = 4 * nsb * nch;
+  if mode == SBC_MODE_JOINT() {
+    crc_bits = crc_bits + nsb;
+    let sb: i64 = 0;
+    while sb < nsb {
+      sbc_bw_put(out, mut ref w, st[SBC_JOIN() + sb] as i64, 1);
+      sb = sb + 1;
+    }
+  }
+  let ch: i64 = 0;
+  while ch < nch {
+    let sb: i64 = 0;
+    while sb < nsb {
+      sbc_bw_put(out, mut ref w, st[SBC_SF() + ch * 8 + sb] as i64, 4);
+      sb = sb + 1;
+    }
+    ch = ch + 1;
+  }
+  sbc_bw_peek_flush(out, ref w);
+  out[3] = sbc_frame_crc(out, crc_bits) as u8;
+
+  b = 0;
+  while b < nblk {
+    ch = 0;
+    while ch < nch {
+      let sb: i64 = 0;
+      while sb < nsb {
+        let n: i64 = st[SBC_BITS() + ch * 8 + sb] as i64;
+        if n > 0 {
+          let levels: i64 = (1 << n) - 1;
+          let s: i64 = st[SBC_SF() + ch * 8 + sb] as i64;
+          let x: i64 = st[SBC_SB() + (b * 2 + ch) * 8 + sb] as i64;
+          let q: i64 = ((x + (1 << (s + 9))) * levels) >> (s + 10);
+          if q < 0 { q = 0; }
+          if q > levels { q = levels; }
+          sbc_bw_put(out, mut ref w, q, n);
+        }
+        sb = sb + 1;
+      }
+      ch = ch + 1;
+    }
+    b = b + 1;
+  }
+  if w[1] > 0 {
+    sbc_bw_put(out, mut ref w, 0, 8 - w[1]);
+  }
+  return w[2];
+}
+
+// ---- decoder ----------------------------------------------------------
+// One block of M subband samples for one channel -> M PCM samples, written
+// interleaved into `pcm`. V history is a doubled ring of 20M words.
+#[bounded_stack(bytes=340)]
+fn sbc_synth_block(st: mut ref [i32; 2048], pcm: mut ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
+  let m: i64 = nsb;
+  let l: i64 = 20 * m;
+  let base: i64 = SBC_HIST() + ch * 320;
+  let p: i64 = (st[SBC_POS() + ch] as i64) - 2 * m;
+  if p < 0 { p = p + l; }
+  st[SBC_POS() + ch] = p as i32;
+  let nco: i64 = if m == 4 { 280 } else { 312 };
+  let po: i64 = if m == 4 { 0 } else { 40 };
+  let sbo: i64 = SBC_SB() + (blk * 2 + ch) * 8;
+  let k: i64 = 0;
+  while k < 2 * m {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < m {
+      acc = acc + (st[nco + k * m + i] as i64) * (st[sbo + i] as i64);
+      i = i + 1;
+    }
+    let v: i32 = ((acc + 16384) >> 15) as i32;
+    st[base + p + k] = v;
+    st[base + p + k + l] = v;
+    k = k + 1;
+  }
+  let j: i64 = 0;
+  while j < m {
+    let acc: i64 = 0;
+    let i: i64 = 0;
+    while i < 10 {
+      let vi: i64 = (i >> 1) * 4 * m + (if (i & 1) == 1 { 3 * m } else { 0 }) + j;
+      acc = acc + (st[base + p + vi] as i64) * (st[po + j + m * i] as i64);
+      i = i + 1;
+    }
+    let x: i64 = ((0 - acc) * m + 134217728) >> 28;
+    if x > 32767 { x = 32767; }
+    if x < -32768 { x = -32768; }
+    let u: i64 = x & 65535;
+    let o: i64 = ((blk * m + j) * nch + ch) * 2;
+    pcm[o] = (u & 255) as u8;
+    pcm[o + 1] = (u >> 8) as u8;
+    j = j + 1;
+  }
+}
+
+// Decodes one frame from frame[0..frame_len) into `pcm`. Returns the PCM
+// bytes written (blocks x subbands x channels x 2), or < 0: SBC_ERR_SYNC,
+// SBC_ERR_PARAM (header outside the specification), SBC_ERR_SHORT (fewer
+// bytes than the header implies), SBC_ERR_CRC. A change of subbands or
+// channel count restarts the filter history.
+#[bounded_stack(bytes=1208)]
+fn sbc_decode(st: mut ref [i32; 2048], frame: ref [u8; 1024], frame_len: i64, pcm: mut ref [u8; 512]) -> i64 {
+  if !sbc_ready(st, SBC_ROLE_DEC()) { return SBC_ERR_NOT_INIT(); }
+  if frame_len < 4 || frame_len > 1024 { return SBC_ERR_SHORT(); }
+  let msbc: i64 = sbc_cfg(st, SBC_C_MSBC());
+  let fidx: i64 = 0;
+  let nblk: i64 = 15;
+  let nsb: i64 = 8;
+  let mode: i64 = SBC_MODE_MONO();
+  let alloc: i64 = SBC_ALLOC_LOUDNESS();
+  let bitpool: i64 = 26;
+  let h1: i64 = frame[1] as i64;
+  if msbc == 1 {
+    if (frame[0] as i64) != 173 { return SBC_ERR_SYNC(); }
+  } else {
+    if (frame[0] as i64) != 156 { return SBC_ERR_SYNC(); }
+    fidx = (h1 >> 6) & 3;
+    nblk = (((h1 >> 4) & 3) + 1) * 4;
+    mode = (h1 >> 2) & 3;
+    alloc = (h1 >> 1) & 1;
+    nsb = if (h1 & 1) == 1 { 8 } else { 4 };
+    bitpool = frame[2] as i64;
+    if !sbc_params_valid(fidx, nblk, nsb, mode, alloc, bitpool) { return SBC_ERR_PARAM(); }
+  }
+  let nch: i64 = if mode == SBC_MODE_MONO() { 1 } else { 2 };
+  let flen: i64 = sbc_frame_length_for(nch, nsb, nblk, mode, bitpool);
+  if flen > frame_len { return SBC_ERR_SHORT(); }
+  let crc_bits: i64 = 4 * nsb * nch + (if mode == SBC_MODE_JOINT() { nsb } else { 0 });
+  if sbc_frame_crc(frame, crc_bits) != (frame[3] as i64) { return SBC_ERR_CRC(); }
+
+  if nsb != sbc_cfg(st, SBC_C_SUBBANDS()) || nch != sbc_cfg(st, SBC_C_NCH()) {
+    sbc_reset_history(st);
+  }
+  sbc_set_cfg(st, fidx, nblk, nsb, mode, alloc, bitpool, msbc);
+
+  let r: [i64; 2] = [32, 0];
+  let sb: i64 = 0;
+  while sb < 8 {
+    st[SBC_JOIN() + sb] = 0 as i32;
+    sb = sb + 1;
+  }
+  if mode == SBC_MODE_JOINT() {
+    sb = 0;
+    while sb < nsb {
+      st[SBC_JOIN() + sb] = sbc_br_get(frame, mut ref r, 1) as i32;
+      sb = sb + 1;
+    }
+  }
+  let ch: i64 = 0;
+  while ch < nch {
+    sb = 0;
+    while sb < nsb {
+      st[SBC_SF() + ch * 8 + sb] = sbc_br_get(frame, mut ref r, 4) as i32;
+      sb = sb + 1;
+    }
+    ch = ch + 1;
+  }
+  sbc_bit_alloc(st);
+
+  // Dequantise: x = 2^(sf+1) * ((2q+1)/levels - 1), via R[b] = 2^30/levels.
+  let b: i64 = 0;
+  while b < nblk {
+    ch = 0;
+    while ch < nch {
+      sb = 0;
+      while sb < nsb {
+        let n: i64 = st[SBC_BITS() + ch * 8 + sb] as i64;
+        let x: i64 = 0;
+        if n > 0 {
+          let q: i64 = sbc_br_get(frame, mut ref r, n);
+          let s: i64 = st[SBC_SF() + ch * 8 + sb] as i64;
+          let t: i64 = (2 * q + 1) * (st[440 + n] as i64) - 1073741824;
+          x = (t + (1 << (20 - s))) >> (21 - s);
+        }
+        st[SBC_SB() + (b * 2 + ch) * 8 + sb] = x as i32;
+        sb = sb + 1;
+      }
+      ch = ch + 1;
+    }
+    b = b + 1;
+  }
+  if mode == SBC_MODE_JOINT() {
+    b = 0;
+    while b < nblk {
+      sb = 0;
+      while sb < nsb {
+        if (st[SBC_JOIN() + sb] as i64) == 1 {
+          let il: i64 = SBC_SB() + (b * 2) * 8 + sb;
+          let ir: i64 = SBC_SB() + (b * 2 + 1) * 8 + sb;
+          let a: i64 = st[il] as i64;
+          let d: i64 = st[ir] as i64;
+          st[il] = (a + d) as i32;
+          st[ir] = (a - d) as i32;
+        }
+        sb = sb + 1;
+      }
+      b = b + 1;
+    }
+  }
+  b = 0;
+  while b < nblk {
+    ch = 0;
+    while ch < nch {
+      sbc_synth_block(st, pcm, ch, b, nsb, nch);
+      ch = ch + 1;
+    }
+    b = b + 1;
+  }
+  return nblk * nsb * nch * 2;
+}

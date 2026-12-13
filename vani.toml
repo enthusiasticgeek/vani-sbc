@@ -1,0 +1,12 @@
+[package]
+name        = "sbc"
+version     = "0.1.0"
+entry       = "src/lib.vani"
+authors     = "enthusiasticgeek"
+license     = "Apache-2.0"
+description = "Bluetooth SBC (A2DP low-complexity subband codec) encoder + decoder and mSBC (HFP wideband speech), pure vani, heap-free, integer-only fixed point: caller-owned [i32; 2048] state, bounded loops, untrusted-frame validation (sync, spec bitpool limits, length, CRC-8). Interop-tested against BlueZ libsbc. Written for DhruvaOS A2DP/HFP."
+registry    = "kosh"
+
+[deps]
+# No external deps -- vani builtins only (integer arithmetic, fixed
+# [T; N] arrays, mmio_read_u32 for the generated table static).

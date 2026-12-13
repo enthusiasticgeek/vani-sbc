@@ -1,0 +1,137 @@
+// Self-contained host test for vani-sbc:  vanic run test/host_test.vani
+//
+// 1. SBC joint stereo 44.1 kHz bitpool 53: encode 40 frames of a two-tone
+//    signal, decode them with the vani decoder, SNR > 30 dB after the
+//    codec delay (73 samples for 8 subbands).
+// 2. mSBC: same round trip, SNR > 25 dB (delay 73).
+// 3. Golden digest of the encoder output: the frames were verified against
+//    BlueZ libsbc by test/interop_test.py; any change to the encoder's
+//    output must be re-verified there and the digest updated.
+// 4. Rejection: bad sync, bad CRC, short frame, out-of-spec bitpool,
+//    uninitialised instance, invalid parameters.
+
+use "../src/lib.vani";
+
+fn put16(pcm: mut ref [u8; 512], idx: i64, v: i64) {
+  let u: i64 = v & 65535;
+  pcm[idx * 2] = (u & 255) as u8;
+  pcm[idx * 2 + 1] = (u >> 8) as u8;
+}
+
+fn get16(pcm: ref [u8; 512], idx: i64) -> i64 {
+  let v: i64 = (pcm[idx * 2] as i64) | ((pcm[idx * 2 + 1] as i64) << 8);
+  return if v >= 32768 { v - 65536 } else { v };
+}
+
+fn tone(n: i64, ch: i64, fs: f64) -> i64 {
+  let t: f64 = (n as f64) / fs;
+  let f1: f64 = 440.0 * ((ch + 1) as f64);
+  let v: f64 = 9000.0 * sin(2.0 * f64_pi() * f1 * t) + 6000.0 * sin(2.0 * f64_pi() * 3100.0 * t);
+  return v as i64;
+}
+
+// Round trip of `frames` frames; returns SNR in dB x 10 (integer).
+fn roundtrip(msbc: bool, frames: i64, digest: mut ref [i64; 1]) -> i64 {
+  let enc: [i32; 2048] = [0 as i32; 2048];
+  let dec: [i32; 2048] = [0 as i32; 2048];
+  let pcm: [u8; 512] = [0 as u8; 512];
+  let out: [u8; 512] = [0 as u8; 512];
+  let frame: [u8; 1024] = [0 as u8; 1024];
+  let fs: f64 = if msbc { 16000.0 } else { 44100.0 };
+  if msbc {
+    if sbc_init_msbc(mut ref enc, SBC_ROLE_ENC()) != 0 { return -1; }
+    if sbc_init_msbc(mut ref dec, SBC_ROLE_DEC()) != 0 { return -1; }
+  } else {
+    if sbc_init(mut ref enc, SBC_ROLE_ENC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53) != 0 { return -1; }
+    if sbc_init(mut ref dec, SBC_ROLE_DEC(), SBC_FREQ_44100(), 16, 8, SBC_MODE_JOINT(), SBC_ALLOC_LOUDNESS(), 53) != 0 { return -1; }
+  }
+  let nch: i64 = if msbc { 1 } else { 2 };
+  let per: i64 = sbc_pcm_bytes(ref enc) / (2 * nch);      // sample frames per SBC frame
+  let delay: i64 = 73;
+  let sig: f64 = 0.0;
+  let noise: f64 = 0.0;
+  let h: i64 = 1469598103;
+  let f: i64 = 0;
+  while f < frames {
+    let i: i64 = 0;
+    while i < per {
+      let ch: i64 = 0;
+      while ch < nch {
+        put16(mut ref pcm, i * nch + ch, tone(f * per + i, ch, fs));
+        ch = ch + 1;
+      }
+      i = i + 1;
+    }
+    let fl: i64 = sbc_encode(mut ref enc, ref pcm, mut ref frame);
+    if fl != sbc_frame_len(ref enc) { return -2; }
+    i = 0;
+    while i < fl {
+      h = ((h ^ (frame[i] as i64)) * 16777619) & 4294967295;
+      i = i + 1;
+    }
+    let pl: i64 = sbc_decode(mut ref dec, ref frame, fl, mut ref out);
+    if pl != sbc_pcm_bytes(ref enc) { return -3; }
+    i = 0;
+    while i < per {
+      let n: i64 = f * per + i;          // output sample index
+      if n >= delay + 300 {
+        let ch: i64 = 0;
+        while ch < nch {
+          let x: f64 = tone(n - delay, ch, fs) as f64;
+          let y: f64 = get16(ref out, i * nch + ch) as f64;
+          sig = sig + x * x;
+          noise = noise + (x - y) * (x - y);
+          ch = ch + 1;
+        }
+      }
+      i = i + 1;
+    }
+    f = f + 1;
+  }
+  digest[0] = h;
+  return ((10.0 * log(sig / noise) / log(10.0)) * 10.0) as i64;
+}
+
+fn main() -> i64 {
+  let fails: i64 = 0;
+  let d: [i64; 1] = [0; 1];
+
+  let snr: i64 = roundtrip(false, 40, mut ref d);
+  print "SBC joint 44.1k bp53 round trip SNR (dB x10):", snr, " digest", d[0];
+  if snr < 300 { print "FAIL: SBC round trip SNR"; fails = fails + 1; }
+  if d[0] != GOLDEN_SBC() { print "FAIL: SBC encoder digest changed (re-verify with interop_test.py)"; fails = fails + 1; }
+
+  let snr2: i64 = roundtrip(true, 40, mut ref d);
+  print "mSBC round trip SNR (dB x10):", snr2, " digest", d[0];
+  if snr2 < 250 { print "FAIL: mSBC round trip SNR"; fails = fails + 1; }
+  if d[0] != GOLDEN_MSBC() { print "FAIL: mSBC encoder digest changed (re-verify with interop_test.py)"; fails = fails + 1; }
+
+  // rejection
+  let enc: [i32; 2048] = [0 as i32; 2048];
+  let dec: [i32; 2048] = [0 as i32; 2048];
+  let pcm: [u8; 512] = [0 as u8; 512];
+  let frame: [u8; 1024] = [0 as u8; 1024];
+  if sbc_encode(mut ref enc, ref pcm, mut ref frame) != SBC_ERR_NOT_INIT() { print "FAIL: encode before init"; fails = fails + 1; }
+  if sbc_init(mut ref enc, SBC_ROLE_ENC(), 2, 16, 8, SBC_MODE_MONO(), 0, 129) != SBC_ERR_PARAM() { print "FAIL: mono bitpool 129 accepted"; fails = fails + 1; }
+  if sbc_init(mut ref enc, SBC_ROLE_ENC(), 2, 10, 8, SBC_MODE_JOINT(), 0, 35) != SBC_ERR_PARAM() { print "FAIL: 10 blocks accepted"; fails = fails + 1; }
+  if sbc_init(mut ref enc, SBC_ROLE_ENC(), 2, 16, 8, SBC_MODE_JOINT(), 0, 35) != 0 { print "FAIL: init"; fails = fails + 1; }
+  if sbc_init(mut ref dec, SBC_ROLE_DEC(), 2, 16, 8, SBC_MODE_JOINT(), 0, 35) != 0 { print "FAIL: init dec"; fails = fails + 1; }
+  if sbc_encode(mut ref dec, ref pcm, mut ref frame) != SBC_ERR_NOT_INIT() { print "FAIL: decoder used as encoder"; fails = fails + 1; }
+  let fl: i64 = sbc_encode(mut ref enc, ref pcm, mut ref frame);
+  if sbc_decode(mut ref dec, ref frame, fl, mut ref pcm) != 512 { print "FAIL: silent frame decode"; fails = fails + 1; }
+  if sbc_decode(mut ref dec, ref frame, fl - 1, mut ref pcm) != SBC_ERR_SHORT() { print "FAIL: short frame"; fails = fails + 1; }
+  frame[3] = (frame[3] ^ (1 as u8));
+  if sbc_decode(mut ref dec, ref frame, fl, mut ref pcm) != SBC_ERR_CRC() { print "FAIL: bad CRC"; fails = fails + 1; }
+  frame[3] = (frame[3] ^ (1 as u8));
+  frame[0] = 157 as u8;
+  if sbc_decode(mut ref dec, ref frame, fl, mut ref pcm) != SBC_ERR_SYNC() { print "FAIL: bad sync"; fails = fails + 1; }
+  frame[0] = 156 as u8;
+  frame[2] = 1 as u8;
+  if sbc_decode(mut ref dec, ref frame, fl, mut ref pcm) != SBC_ERR_PARAM() { print "FAIL: bitpool 1"; fails = fails + 1; }
+
+  if fails == 0 { print "PASS"; } else { print "FAIL", fails; }
+  return fails;
+}
+
+fn GOLDEN_SBC() -> i64 { return 1319837070; }
+fn GOLDEN_MSBC() -> i64 { return 3179086158; }

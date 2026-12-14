@@ -526,16 +526,21 @@ fn sbc_frame_crc(buf: ref [u8; 1024], nbits_after: i64) -> i64 {
 
 // ---- bit writer / reader ----------------------------------------------
 // w[0] pending bits, w[1] pending count (< 8 between calls), w[2] byte pos.
-#[bounded_stack(bytes=72)]
+#[bounded_stack(bytes=144)]
+#[inline]
 fn sbc_bw_put(out: mut ref [u8; 1024], w: mut ref [i64; 4], v: i64, n: i64) {
-  w[0] = (w[0] << n) | (v & ((1 << n) - 1));
-  w[1] = w[1] + n;
-  while w[1] >= 8 {
-    w[1] = w[1] - 8;
-    out[w[2]] = ((w[0] >> w[1]) & 255) as u8;
-    w[2] = w[2] + 1;
+  // pending bits < 8, n <= 16: the accumulator stays below 2^24
+  let acc: i64 = wrapping_add(w[0] << n, v & wrapping_sub(1 << n, 1));
+  let nb: i64 = wrapping_add(w[1], n);
+  let pos: i64 = w[2];
+  while nb >= 8 {
+    nb = wrapping_sub(nb, 8);
+    out[pos] = ((acc >> nb) & 255) as u8;
+    pos = wrapping_add(pos, 1);
   }
-  w[0] = w[0] & ((1 << w[1]) - 1);
+  w[0] = acc & wrapping_sub(1 << nb, 1);
+  w[1] = nb;
+  w[2] = pos;
 }
 
 // Writes the pending partial byte (zero padded) without consuming it.
@@ -548,17 +553,18 @@ fn sbc_bw_peek_flush(out: mut ref [u8; 1024], w: ref [i64; 4]) {
 }
 
 // r[0] = bit position. Callers check the frame length first.
-#[bounded_stack(bytes=104)]
+#[bounded_stack(bytes=128)]
+#[inline]
+#[wcet(cycles=113)]
 fn sbc_br_get(buf: ref [u8; 1024], r: mut ref [i64; 2], n: i64) -> i64 {
-  let v: i64 = 0;
-  let i: i64 = 0;
-  while i < n {
-    let pos: i64 = r[0];
-    v = (v << 1) | (((buf[pos >> 3] as i64) >> (7 - (pos & 7))) & 1);
-    r[0] = pos + 1;
-    i = i + 1;
-  }
-  return v;
+  // n <= 16 and the bit offset <= 7: the field lies in three bytes; a
+  // frame is at most 524 bytes, so byte + 2 stays inside the buffer
+  if n <= 0 { return 0; }
+  let pos: i64 = r[0];
+  let by: i64 = pos >> 3;
+  let w24: i64 = ((buf[by] as i64) << 16) | ((buf[by + 1] as i64) << 8) | (buf[by + 2] as i64);
+  r[0] = wrapping_add(pos, n);
+  return (w24 >> wrapping_sub(wrapping_sub(24, pos & 7), n)) & wrapping_sub(1 << n, 1);
 }
 
 // ---- encoder ----------------------------------------------------------
@@ -575,7 +581,7 @@ fn sbc_pcm_sample(pcm: ref [u8; 512], idx: i64) -> i32 {
 
 // One block of M input samples for one channel -> M subband samples (Q8)
 // at SBC_SB for (blk, ch). History is a doubled ring of 10M words.
-#[bounded_stack(bytes=452)]
+#[bounded_stack(bytes=468)]
 fn sbc_analyze_block(st: mut ref [i32; 2048], pcm: ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
   let m: i64 = nsb;
   let l: i64 = 10 * m;
@@ -583,13 +589,18 @@ fn sbc_analyze_block(st: mut ref [i32; 2048], pcm: ref [u8; 512], ch: i64, blk: 
   let p: i64 = (st[SBC_POS() + ch] as i64) - m;
   if p < 0 { p = p + l; }
   st[SBC_POS() + ch] = p as i32;
+  // sample j of the block goes to X[M-1-j]: walk the PCM forward and the
+  // ring backward (wrapping: all indices are bounded by the configuration)
+  let si: i64 = wrapping_add(wrapping_mul(wrapping_mul(blk, m), nch), ch);
+  let q: i64 = wrapping_add(base, wrapping_sub(wrapping_add(p, m), 1));
   let j: i64 = 0;
   while j < m {
-    let s: i32 = sbc_pcm_sample(pcm, (blk * m + j) * nch + ch);
-    let q: i64 = p + m - 1 - j;
-    st[base + q] = s;
-    st[base + q + l] = s;
-    j = j + 1;
+    let s: i32 = sbc_pcm_sample(pcm, si);
+    st[q] = s;
+    st[wrapping_add(q, l)] = s;
+    si = wrapping_add(si, nch);
+    q = wrapping_sub(q, 1);
+    j = wrapping_add(j, 1);
   }
   let so: i64 = SBC_SB() + (blk * 2 + ch) * 8;
   if m == 8 { sbc_an8(st, base + p, so); } else { sbc_an4(st, base + p, so); }
@@ -610,18 +621,22 @@ fn sbc_scale_of(maxabs: i64) -> i64 {
   return s;
 }
 
-#[bounded_stack(bytes=208)]
+#[bounded_stack(bytes=224)]
 fn sbc_scale_factors(st: mut ref [i32; 2048], nblk: i64, nsb: i64, nch: i64) {
   let ch: i64 = 0;
   while ch < nch {
     let sb: i64 = 0;
     while sb < nsb {
+      // the scale factor depends only on the highest set bit of the
+      // largest magnitude: OR-ing the magnitudes gives the same answer
       let mx: i64 = 0;
+      let idx: i64 = wrapping_add(SBC_SB(), wrapping_add(ch * 8, sb));
       let b: i64 = 0;
       while b < nblk {
-        let a: i64 = sbc_abs64(st[SBC_SB() + (b * 2 + ch) * 8 + sb] as i64);
-        if a > mx { mx = a; }
-        b = b + 1;
+        let v: i64 = st[idx] as i64;
+        mx = mx | (if v < 0 { wrapping_sub(0, v) } else { v });
+        idx = wrapping_add(idx, 16);
+        b = wrapping_add(b, 1);
       }
       st[SBC_SF() + ch * 8 + sb] = sbc_scale_of(mx) as i32;
       sb = sb + 1;
@@ -674,7 +689,7 @@ fn sbc_joint_decide(st: mut ref [i32; 2048], nblk: i64, nsb: i64) {
 
 // Encodes one frame: sbc_pcm_bytes(st) bytes of interleaved little-endian
 // int16 from `pcm` -> `out`. Returns the frame length, or < 0.
-#[bounded_stack(bytes=1024)]
+#[bounded_stack(bytes=1560)]
 fn sbc_encode(st: mut ref [i32; 2048], pcm: ref [u8; 512], out: mut ref [u8; 1024]) -> i64 {
   if !sbc_ready(st, SBC_ROLE_ENC()) { return SBC_ERR_NOT_INIT(); }
   let nblk: i64 = sbc_cfg(st, SBC_C_BLOCKS());
@@ -732,27 +747,47 @@ fn sbc_encode(st: mut ref [i32; 2048], pcm: ref [u8; 512], out: mut ref [u8; 102
   sbc_bw_peek_flush(out, ref w);
   out[3] = sbc_frame_crc(out, crc_bits) as u8;
 
+  // per (channel, subband): bits, levels, rounding offset, shift -- once
+  // per frame; the per-sample work is then one multiply and a shift
+  // (wrapping: |x| < 2^25 and levels < 2^16, far inside i64)
+  let qn: [i64; 16] = [0; 16];
+  let ql: [i64; 16] = [0; 16];
+  let qo: [i64; 16] = [0; 16];
+  let qs: [i64; 16] = [0; 16];
+  let k: i64 = 0;
+  while k < 16 {
+    let n: i64 = st[SBC_BITS() + k] as i64;
+    let sf: i64 = st[SBC_SF() + k] as i64;
+    qn[k] = n;
+    ql[k] = wrapping_sub(1 << n, 1);
+    qo[k] = 1 << (sf + 9);
+    qs[k] = sf + 10;
+    k = k + 1;
+  }
   b = 0;
+  let row: i64 = SBC_SB();
   while b < nblk {
     ch = 0;
     while ch < nch {
+      let kb: i64 = ch * 8;
       let sb: i64 = 0;
       while sb < nsb {
-        let n: i64 = st[SBC_BITS() + ch * 8 + sb] as i64;
+        let kk: i64 = wrapping_add(kb, sb);
+        let n: i64 = qn[kk];
         if n > 0 {
-          let levels: i64 = (1 << n) - 1;
-          let s: i64 = st[SBC_SF() + ch * 8 + sb] as i64;
-          let x: i64 = st[SBC_SB() + (b * 2 + ch) * 8 + sb] as i64;
-          let q: i64 = ((x + (1 << (s + 9))) * levels) >> (s + 10);
+          let levels: i64 = ql[kk];
+          let x: i64 = st[wrapping_add(row, kk)] as i64;
+          let q: i64 = wrapping_mul(wrapping_add(x, qo[kk]), levels) >> qs[kk];
           if q < 0 { q = 0; }
           if q > levels { q = levels; }
           sbc_bw_put(out, mut ref w, q, n);
         }
-        sb = sb + 1;
+        sb = wrapping_add(sb, 1);
       }
-      ch = ch + 1;
+      ch = wrapping_add(ch, 1);
     }
-    b = b + 1;
+    row = wrapping_add(row, 16);
+    b = wrapping_add(b, 1);
   }
   if w[1] > 0 {
     sbc_bw_put(out, mut ref w, 0, 8 - w[1]);
@@ -782,7 +817,7 @@ fn sbc_synth_block(st: mut ref [i32; 2048], pcm: mut ref [u8; 512], ch: i64, blk
 // SBC_ERR_PARAM (header outside the specification), SBC_ERR_SHORT (fewer
 // bytes than the header implies), SBC_ERR_CRC. A change of subbands or
 // channel count restarts the filter history.
-#[bounded_stack(bytes=1208)]
+#[bounded_stack(bytes=1744)]
 fn sbc_decode(st: mut ref [i32; 2048], frame: ref [u8; 1024], frame_len: i64, pcm: mut ref [u8; 512]) -> i64 {
   if !sbc_ready(st, SBC_ROLE_DEC()) { return SBC_ERR_NOT_INIT(); }
   if frame_len < 4 || frame_len > 1024 { return SBC_ERR_SHORT(); }
@@ -842,26 +877,45 @@ fn sbc_decode(st: mut ref [i32; 2048], frame: ref [u8; 1024], frame_len: i64, pc
   sbc_bit_alloc(st);
 
   // Dequantise: x = 2^(sf+1) * ((2q+1)/levels - 1), via R[b] = 2^30/levels.
+  // per (channel, subband): bits, reciprocal, rounding offset, shift
+  // (wrapping: (2q+1) < 2^17 times a reciprocal <= 2^30, well inside i64)
+  let dn: [i64; 16] = [0; 16];
+  let dr: [i64; 16] = [0; 16];
+  let dof: [i64; 16] = [0; 16];
+  let dsh: [i64; 16] = [0; 16];
+  let k: i64 = 0;
+  while k < 16 {
+    let n: i64 = st[SBC_BITS() + k] as i64;
+    let sf: i64 = st[SBC_SF() + k] as i64;
+    dn[k] = n;
+    dr[k] = st[440 + n] as i64;
+    dof[k] = 1 << (20 - sf);
+    dsh[k] = 21 - sf;
+    k = k + 1;
+  }
   let b: i64 = 0;
+  let row: i64 = SBC_SB();
   while b < nblk {
     ch = 0;
     while ch < nch {
+      let kb: i64 = ch * 8;
       sb = 0;
       while sb < nsb {
-        let n: i64 = st[SBC_BITS() + ch * 8 + sb] as i64;
+        let kk: i64 = wrapping_add(kb, sb);
+        let n: i64 = dn[kk];
         let x: i64 = 0;
         if n > 0 {
           let q: i64 = sbc_br_get(frame, mut ref r, n);
-          let s: i64 = st[SBC_SF() + ch * 8 + sb] as i64;
-          let t: i64 = (2 * q + 1) * (st[440 + n] as i64) - 1073741824;
-          x = (t + (1 << (20 - s))) >> (21 - s);
+          let t: i64 = wrapping_sub(wrapping_mul(wrapping_add(wrapping_add(q, q), 1), dr[kk]), 1073741824);
+          x = wrapping_add(t, dof[kk]) >> dsh[kk];
         }
-        st[SBC_SB() + (b * 2 + ch) * 8 + sb] = x as i32;
-        sb = sb + 1;
+        st[wrapping_add(row, kk)] = x as i32;
+        sb = wrapping_add(sb, 1);
       }
-      ch = ch + 1;
+      ch = wrapping_add(ch, 1);
     }
-    b = b + 1;
+    row = wrapping_add(row, 16);
+    b = wrapping_add(b, 1);
   }
   if mode == SBC_MODE_JOINT() {
     b = 0;
@@ -940,7 +994,7 @@ fn sbc_get16(pcm: ref [u8; 512], idx: i64) -> i64 {
 // for 4) with the input. res[0] = FNV-1a digest of every frame byte,
 // res[1] = signal energy, res[2] = error energy. Returns 0, or the first
 // encode/decode error.
-#[bounded_stack(bytes=3560)]
+#[bounded_stack(bytes=4096)]
 fn sbc_self_test(enc: mut ref [i32; 2048], dec: mut ref [i32; 2048], pcm: mut ref [u8; 512],
                  out: mut ref [u8; 512], frame: mut ref [u8; 1024], frames: i64, res: mut ref [i64; 4]) -> i64 {
   let nch: i64 = sbc_cfg(enc, SBC_C_NCH());

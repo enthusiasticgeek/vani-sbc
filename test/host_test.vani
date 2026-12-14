@@ -149,7 +149,7 @@ fn main() -> i64 {
   return fails;
 }
 
-fn GOLDEN_SBC() -> i64 { return 1319837070; }
-fn GOLDEN_MSBC() -> i64 { return 3179086158; }
-fn GOLDEN_SELF_SBC() -> i64 { return 3826614571; }
-fn GOLDEN_SELF_MSBC() -> i64 { return 355614804; }
+fn GOLDEN_SBC() -> i64 { return 1385121913; }
+fn GOLDEN_MSBC() -> i64 { return 1725148874; }
+fn GOLDEN_SELF_SBC() -> i64 { return 172243809; }
+fn GOLDEN_SELF_MSBC() -> i64 { return 3890037971; }

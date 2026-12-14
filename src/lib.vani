@@ -29,63 +29,82 @@
 // are all checked before any sample is touched.
 
 use "tables.vani";
+use "kernels.vani";
 
 // ---- public constants -------------------------------------------------
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_ROLE_ENC() -> i64 { return 1; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_ROLE_DEC() -> i64 { return 2; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_FREQ_16000() -> i64 { return 0; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_FREQ_32000() -> i64 { return 1; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_FREQ_44100() -> i64 { return 2; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_FREQ_48000() -> i64 { return 3; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_MODE_MONO() -> i64 { return 0; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_MODE_DUAL() -> i64 { return 1; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_MODE_STEREO() -> i64 { return 2; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_MODE_JOINT() -> i64 { return 3; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_ALLOC_LOUDNESS() -> i64 { return 0; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_ALLOC_SNR() -> i64 { return 1; }
 
 // Error codes (negative returns).
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_ERR_NOT_INIT() -> i64 { return -1; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_ERR_SYNC() -> i64 { return -2; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_ERR_PARAM() -> i64 { return -3; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_ERR_SHORT() -> i64 { return -4; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_ERR_CRC() -> i64 { return -5; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_ERR_TABLES() -> i64 { return -6; }
 
 // Largest frame the specification allows (dual channel, 8 subbands, 16
@@ -101,72 +120,94 @@ fn sbc_pcm_max() -> i64 { return 512; }
 // ---- state layout (i32 indices) ---------------------------------------
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_TAB() -> i64 { return 0; }        // 457 table words
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_CFG() -> i64 { return 460; }      // 12 config words
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_POS() -> i64 { return 472; }      // ring position per channel
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_SF() -> i64 { return 480; }       // scale factor [ch*8+sb]
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_BITS() -> i64 { return 496; }     // allocated bits [ch*8+sb]
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_NEED() -> i64 { return 512; }     // bitneed [ch*8+sb]
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_JOIN() -> i64 { return 528; }     // joint flags [sb]
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_Y() -> i64 { return 536; }        // analysis scratch, 2M words
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_SB() -> i64 { return 560; }       // subband samples [(blk*2+ch)*8+sb]
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_HIST() -> i64 { return 816; }     // per channel 320 words of history
 #[bounded_stack(bytes=36)]
 #[wcet(cycles=7)]
+#[inline]
 fn SBC_MAGIC() -> i32 { return 1396851523 as i32; }  // "SBCC"
 
 // config word offsets
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_FREQ() -> i64 { return 0; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_BLOCKS() -> i64 { return 1; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_SUBBANDS() -> i64 { return 2; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_MODE() -> i64 { return 3; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_ALLOC() -> i64 { return 4; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_BITPOOL() -> i64 { return 5; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_MSBC() -> i64 { return 6; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_NCH() -> i64 { return 7; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_MAGIC() -> i64 { return 8; }
 #[bounded_stack(bytes=40)]
 #[wcet(cycles=6)]
+#[inline]
 fn SBC_C_ROLE() -> i64 { return 9; }
 
 #[bounded_stack(bytes=96)]
 #[wcet(cycles=26)]
+#[inline]
 fn sbc_cfg(st: ref [i32; 2048], k: i64) -> i64 { return st[SBC_CFG() + k] as i64; }
 
 // ---- table setup ------------------------------------------------------
@@ -523,6 +564,7 @@ fn sbc_br_get(buf: ref [u8; 1024], r: mut ref [i64; 2], n: i64) -> i64 {
 // ---- encoder ----------------------------------------------------------
 #[bounded_stack(bytes=84)]
 #[wcet(cycles=67)]
+#[inline]
 fn sbc_pcm_sample(pcm: ref [u8; 512], idx: i64) -> i32 {
   let lo: i64 = pcm[idx * 2] as i64;
   let hi: i64 = pcm[idx * 2 + 1] as i64;
@@ -533,7 +575,7 @@ fn sbc_pcm_sample(pcm: ref [u8; 512], idx: i64) -> i32 {
 
 // One block of M input samples for one channel -> M subband samples (Q8)
 // at SBC_SB for (blk, ch). History is a doubled ring of 10M words.
-#[bounded_stack(bytes=360)]
+#[bounded_stack(bytes=452)]
 fn sbc_analyze_block(st: mut ref [i32; 2048], pcm: ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
   let m: i64 = nsb;
   let l: i64 = 10 * m;
@@ -549,35 +591,13 @@ fn sbc_analyze_block(st: mut ref [i32; 2048], pcm: ref [u8; 512], ch: i64, blk: 
     st[base + q + l] = s;
     j = j + 1;
   }
-  let po: i64 = if m == 4 { 0 } else { 40 };
-  let co: i64 = if m == 4 { 120 } else { 152 };
-  let i: i64 = 0;
-  while i < 2 * m {
-    let acc: i64 = 0;
-    let t: i64 = 0;
-    while t < 5 {
-      let idx: i64 = i + 2 * m * t;
-      acc = acc + (st[po + idx] as i64) * (st[base + p + idx] as i64);
-      t = t + 1;
-    }
-    st[SBC_Y() + i] = ((acc + 128) >> 8) as i32;
-    i = i + 1;
-  }
-  let k: i64 = 0;
-  while k < m {
-    let acc: i64 = 0;
-    i = 0;
-    while i < 2 * m {
-      acc = acc + (st[co + k * 2 * m + i] as i64) * (st[SBC_Y() + i] as i64);
-      i = i + 1;
-    }
-    st[SBC_SB() + (blk * 2 + ch) * 8 + k] = ((acc + 262144) >> 19) as i32;
-    k = k + 1;
-  }
+  let so: i64 = SBC_SB() + (blk * 2 + ch) * 8;
+  if m == 8 { sbc_an8(st, base + p, so); } else { sbc_an4(st, base + p, so); }
 }
 
 #[bounded_stack(bytes=48)]
 #[wcet(cycles=21)]
+#[inline]
 fn sbc_abs64(v: i64) -> i64 { return if v < 0 { 0 - v } else { v }; }
 
 // Smallest s in 0..15 with max|x| < 2^(s+1) (x in Q8).
@@ -743,7 +763,8 @@ fn sbc_encode(st: mut ref [i32; 2048], pcm: ref [u8; 512], out: mut ref [u8; 102
 // ---- decoder ----------------------------------------------------------
 // One block of M subband samples for one channel -> M PCM samples, written
 // interleaved into `pcm`. V history is a doubled ring of 20M words.
-#[bounded_stack(bytes=340)]
+#[bounded_stack(bytes=592)]
+#[wcet(cycles=4159)]
 fn sbc_synth_block(st: mut ref [i32; 2048], pcm: mut ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
   let m: i64 = nsb;
   let l: i64 = 20 * m;
@@ -751,40 +772,9 @@ fn sbc_synth_block(st: mut ref [i32; 2048], pcm: mut ref [u8; 512], ch: i64, blk
   let p: i64 = (st[SBC_POS() + ch] as i64) - 2 * m;
   if p < 0 { p = p + l; }
   st[SBC_POS() + ch] = p as i32;
-  let nco: i64 = if m == 4 { 280 } else { 312 };
-  let po: i64 = if m == 4 { 0 } else { 40 };
   let sbo: i64 = SBC_SB() + (blk * 2 + ch) * 8;
-  let k: i64 = 0;
-  while k < 2 * m {
-    let acc: i64 = 0;
-    let i: i64 = 0;
-    while i < m {
-      acc = acc + (st[nco + k * m + i] as i64) * (st[sbo + i] as i64);
-      i = i + 1;
-    }
-    let v: i32 = ((acc + 16384) >> 15) as i32;
-    st[base + p + k] = v;
-    st[base + p + k + l] = v;
-    k = k + 1;
-  }
-  let j: i64 = 0;
-  while j < m {
-    let acc: i64 = 0;
-    let i: i64 = 0;
-    while i < 10 {
-      let vi: i64 = (i >> 1) * 4 * m + (if (i & 1) == 1 { 3 * m } else { 0 }) + j;
-      acc = acc + (st[base + p + vi] as i64) * (st[po + j + m * i] as i64);
-      i = i + 1;
-    }
-    let x: i64 = ((0 - acc) * m + 134217728) >> 28;
-    if x > 32767 { x = 32767; }
-    if x < -32768 { x = -32768; }
-    let u: i64 = x & 65535;
-    let o: i64 = ((blk * m + j) * nch + ch) * 2;
-    pcm[o] = (u & 255) as u8;
-    pcm[o + 1] = (u >> 8) as u8;
-    j = j + 1;
-  }
+  let o0: i64 = ((blk * m) * nch + ch) * 2;
+  if m == 8 { sbc_syn8(st, sbo, base, p, pcm, o0, nch * 2); } else { sbc_syn4(st, sbo, base, p, pcm, o0, nch * 2); }
 }
 
 // Decodes one frame from frame[0..frame_len) into `pcm`. Returns the PCM
@@ -938,6 +928,7 @@ fn sbc_test_signal(pcm: mut ref [u8; 512], frames_n: i64, nch: i64, n0: i64, lcg
 
 #[bounded_stack(bytes=64)]
 #[wcet(cycles=60)]
+#[inline]
 fn sbc_get16(pcm: ref [u8; 512], idx: i64) -> i64 {
   let v: i64 = (pcm[idx * 2] as i64) | ((pcm[idx * 2 + 1] as i64) << 8);
   return if v >= 32768 { v - 65536 } else { v };

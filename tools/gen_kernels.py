@@ -67,6 +67,13 @@ def gen_analysis(M):
     emit(f"// analysis, {M} subbands: X at st[b .. b+{10 * M}) (newest first), S (Q8) -> st[so .. so+{M})")
     emit("#[bounded_stack(bytes = 512)]")
     emit(f"fn sbc_an{M}(st: mut ref [i32; 2048], b: i64, so: i64) {{")
+    # The extreme indices first: their bounds checks trap on a bad caller as
+    # before, and afterwards 0 <= b <= 2048-10M (and the same for so) is a
+    # dominating fact, so an optimiser can prove every access below in range.
+    emit(f"  let _blo: i32 = st[b];")
+    emit(f"  let _bhi: i32 = st[b + {10 * M - 1}];")
+    emit(f"  let _slo: i32 = st[so];")
+    emit(f"  let _shi: i32 = st[so + {M - 1}];")
     for i in range(2 * M):
         if i == 3 * M // 2:
             continue                       # column 3M/2 of A is zero
@@ -122,6 +129,11 @@ def gen_synthesis(M):
     emit("#[bounded_stack(bytes = 512)]")
     emit(f"fn sbc_syn{M}(st: mut ref [i32; 2048], so: i64, vb: i64, p: i64, pcm: mut ref [u8; 512], o0: i64, pstride: i64) {{")
     L = 20 * M
+    emit("  let vp: i64 = vb + p;")
+    emit(f"  let _vlo: i32 = st[vp];")
+    emit(f"  let _vhi: i32 = st[vp + {L + 2 * M - 1}];")
+    emit(f"  let _slo: i32 = st[so];")
+    emit(f"  let _shi: i32 = st[so + {M - 1}];")
     for i in range(M):
         emit(f"  let s{i}: i64 = st[so + {i}] as i64;")
     for r, k in enumerate(reps):
@@ -130,15 +142,15 @@ def gen_synthesis(M):
     for k in range(2 * M):
         pk = plan[k]
         val = "(0 as i32)" if pk is None else (f"(r{pk[0]} as i32)" if pk[1] > 0 else f"((0 - r{pk[0]}) as i32)")
-        emit(f"  st[vb + p + {k}] = {val};")
-        emit(f"  st[vb + p + {k + L}] = {val};")
+        emit(f"  st[vp + {k}] = {val};")
+        emit(f"  st[vp + {k + L}] = {val};")
     for j in range(M):
         prods = []
         for i in range(10):
             vi = (i >> 1) * 4 * M + (3 * M if (i & 1) else 0) + j
             c = C15[j + M * i]
             if c != 0:
-                prods.append(f"wrapping_mul(st[vb + p + {vi}] as i64, {lit64(-c * M)})")
+                prods.append(f"wrapping_mul(st[vp + {vi}] as i64, {lit64(-c * M)})")
         emit(f"  let a{j}: i64 = {wsum(prods + ['(4194304 as i64)'], 'i64')} >> (23 as i64);")
         emit(f"  let x{j}: i64 = if a{j} > 32767 {{ 32767 }} else {{ if a{j} < (0 - 32768) {{ 0 - 32768 }} else {{ a{j} }} }};")
         emit(f"  let u{j}: i64 = x{j} & 65535;")

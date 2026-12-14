@@ -581,7 +581,7 @@ fn sbc_pcm_sample(pcm: ref [u8; 512], idx: i64) -> i32 {
 
 // One block of M input samples for one channel -> M subband samples (Q8)
 // at SBC_SB for (blk, ch). History is a doubled ring of 10M words.
-#[bounded_stack(bytes=468)]
+#[bounded_stack(bytes=484)]
 fn sbc_analyze_block(st: mut ref [i32; 2048], pcm: ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
   let m: i64 = nsb;
   let l: i64 = 10 * m;
@@ -798,7 +798,7 @@ fn sbc_encode(st: mut ref [i32; 2048], pcm: ref [u8; 512], out: mut ref [u8; 102
 // ---- decoder ----------------------------------------------------------
 // One block of M subband samples for one channel -> M PCM samples, written
 // interleaved into `pcm`. V history is a doubled ring of 20M words.
-#[bounded_stack(bytes=592)]
+#[bounded_stack(bytes=616)]
 #[wcet(cycles=4159)]
 fn sbc_synth_block(st: mut ref [i32; 2048], pcm: mut ref [u8; 512], ch: i64, blk: i64, nsb: i64, nch: i64) {
   let m: i64 = nsb;
